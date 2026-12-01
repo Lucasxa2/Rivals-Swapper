@@ -590,7 +590,7 @@ pub fn create(
         // Cue_Ability_Loop_10365101_803_BP next to the default's Cue_Ability_Loop_10365101_BP).
         // No default sits at the same path, so the cue lists above skip it. Place it on the
         // default's path (re-parented when it subclasses the default).
-        if std::env::var_os("RS_SUFFIX_CUES").is_some() {
+        if feature("RS_SUFFIX_CUES", false) {
             if let Some(skin) = cue_skin.filter(|s| *s != target_id && s.len() > 3) {
                 if let (Some(own), Some(defaults)) = (index.cues.get(skin), index.cues.get(target_id)) {
                     let tag = format!("_{}_BP", &skin[skin.len() - 3..]);
@@ -606,8 +606,11 @@ pub fn create(
                     pairs.sort();
                     let mut made: HashSet<String> = HashSet::new();
                     for (package, target) in &pairs {
+                        // The class inside the package is named after the suffix cue
+                        // (Cue_Ability_Loop_10257101_002_BP_C); the game loads the default's
+                        // name from the default's path, so the class takes that name.
                         let inherits =
-                            place_cue(game, work_dir, &content_dir, package, target, &mut made)?;
+                            place_blueprint(game, work_dir, &content_dir, package, target, &mut made)?;
                         log(format!(
                             "  Suffix cue: {package} -> {target}{}",
                             if inherits { " (re-parented)" } else { "" }
@@ -656,6 +659,26 @@ pub fn create(
                     };
                     let file = pkg.rsplit('/').next().unwrap_or(pkg);
                     let s = ns(pkg, &up);
+                    // A skin cue that sets a bAbsolute* flag the default cue doesn't (Mantis
+                    // Morning Dew's Cue_Scope_Loop_10207101_BP sets bAbsoluteRotation, so the
+                    // ult's ground effect keeps its orientation instead of swinging with her
+                    // attack animations): only a subclass carries a component property, a
+                    // name swap can't. Opt-in (RS_ABS_SUBCLASS=1): on Mantis it left the ult
+                    // with no ground fill and no ribbons, only a thin ring.
+                    let abs_flags = |p: &str| -> HashSet<String> {
+                        game.extract_package(p, &work_dir.join("scan"))
+                            .ok()
+                            .and_then(|f| names(&f).ok())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|n| n.starts_with("bAbsolute"))
+                            .collect()
+                    };
+                    let abs_skin = if feature("RS_ABS_SUBCLASS", false) {
+                        abs_flags(pkg)
+                    } else {
+                        HashSet::new()
+                    };
                     // A skin cue with no Niagara system of its own has nothing for the name swap
                     // to carry (its components or properties are what differ): only a subclass
                     // brings them (RS_NO_EMPTY_REPARENT turns this off).
@@ -671,6 +694,12 @@ pub fn create(
                             rel.rsplit('/').next().is_some_and(|f| f.eq_ignore_ascii_case(file))
                         })
                         .any(|(_, d)| {
+                            if !abs_skin.is_empty() {
+                                let def_flags = abs_flags(d);
+                                if abs_skin.iter().any(|f| !def_flags.contains(f)) {
+                                    return true;
+                                }
+                            }
                             let dn = ns(d, &vfx);
                             if dn.iter().any(|r| !s.contains(r)) && s.iter().all(|r| dn.contains(r)) {
                                 return true;
@@ -748,6 +777,35 @@ pub fn create(
                                     continue;
                                 }
                                 Err(e) => log(format!("  Upgraded FX: {file_name}: MarvelGAS cue left as is: {e:#}")),
+                            }
+                        }
+                    }
+                    // An unlockable cue with no namesake among the default's cues that subclasses
+                    // one of them under another name (Cloak & Dagger's Cue_Scope_Loop_10257103_BP,
+                    // a subclass of the default's ..._10257102_BP that draws the ult's crystal
+                    // floor): the name swap can't pair it, so it takes over its parent's path,
+                    // the class renamed to the parent's. Opt-in (RS_PARENT_CUE=1): in Cloak & Dagger's case the
+                    // game kept the parent's own system; the NS pairing above handles it instead.
+                    if feature("RS_PARENT_CUE", false)
+                        && !by_name.contains_key(&file_name.to_ascii_lowercase())
+                    {
+                        let defaults: HashSet<String> =
+                            by_name.values().flatten().map(|s| (*s).clone()).collect();
+                        let parent = game
+                            .extract_package(package, &work_dir.join("extract"))
+                            .ok()
+                            .and_then(|f| names(&f).ok())
+                            .and_then(|ns| ns.into_iter().find(|n| defaults.contains(n)));
+                        if let Some(parent) = parent {
+                            match place_blueprint(game, work_dir, &content_dir, package, &parent, &mut cue_bases) {
+                                Ok(_) => {
+                                    log(format!(
+                                        "  Upgraded FX: {file_name} -> {parent} (re-parented, renamed)"
+                                    ));
+                                    upgraded += 1;
+                                    continue;
+                                }
+                                Err(e) => log(format!("  Upgraded FX: {file_name}: parent cue left as is: {e:#}")),
                             }
                         }
                     }
@@ -1285,6 +1343,20 @@ pub fn create(
                 for p in game.packages_under(&own_vfx) {
                     swaps.entry(p[own_vfx.len()..].to_ascii_lowercase()).or_insert(p);
                 }
+                // Diagnostic (RS_NS_SKIP=range_02,release_02): keep the default skin's version
+                // of the Niagara systems whose path contains one of these words, to tell which
+                // system draws which part of an ultimate.
+                if let Ok(skip) = std::env::var("RS_NS_SKIP") {
+                    for word in skip.split(',') {
+                        let word = word.trim().to_ascii_lowercase();
+                        if word.is_empty() {
+                            continue;
+                        }
+                        let before = swaps.len();
+                        swaps.retain(|rel, _| !rel.contains(&word));
+                        log(format!("  RS_NS_SKIP {word}: {} swap(s) dropped", before - swaps.len()));
+                    }
+                }
                 // Cues whose skin version uses differently named systems than the default
                 // one (Trajectory_01 for Trajectory_03): when the same number is left over on
                 // each side, pair them in order.
@@ -1315,7 +1387,35 @@ pub fn create(
                             continue;
                         }
                         let skin_ns = ns_of(&package, &up);
-                        for def in by_name.get(&file_name.to_ascii_lowercase()).into_iter().flatten() {
+                        let mut defs: Vec<&String> = by_name
+                            .get(&file_name.to_ascii_lowercase())
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect();
+                        // A cue with no namesake that subclasses one of the default's cues under
+                        // another name (Cloak & Dagger's Cue_Scope_Loop_10257103_BP, the ult's
+                        // floor, a subclass of the default's ..._10257102_BP) is paired with that
+                        // parent: its system replaces the one the parent names.
+                        if defs.is_empty() && feature("RS_PARENT_CUE_PAIR", true) {
+                            let skin_names = game
+                                .extract_package(&package, &work_dir.join("scan"))
+                                .ok()
+                                .and_then(|f| names(&f).ok())
+                                .unwrap_or_default();
+                            if let Some(parent) = index
+                                .cues
+                                .get(target_id.as_str())
+                                .into_iter()
+                                .flatten()
+                                .map(|(_, p)| p)
+                                .find(|p| skin_names.iter().any(|n| n == *p))
+                            {
+                                log(format!("  NS pair: {file_name} pairs with its parent {parent}"));
+                                defs.push(parent);
+                            }
+                        }
+                        for def in defs {
                             let def_ns = ns_of(def, &vfx);
                             let rel_s = |n: &str| n[up.len()..].to_ascii_lowercase();
                             let rel_d = |n: &str| n[vfx.len()..].to_ascii_lowercase();
@@ -1389,6 +1489,21 @@ pub fn create(
                                 log(format!(
                                     "  NS unpaired: {file_name}: default-only {d_only:?}, skin-only {s_only:?}"
                                 ));
+                            }
+                            // Diagnostic (RS_TEST_HIT_AS_T03=1): the ult's hit system (Cloak &
+                            // Dagger's NS_102571_Hit_01) is drawn with the skin's cocoon system
+                            // (NS_102571_Trajectory_03), to tell whether that system renders at all.
+                            if std::env::var_os("RS_TEST_HIT_AS_T03").is_some()
+                                && file_name.contains("10257101")
+                            {
+                                let d = def_ns.iter().find(|n| n.ends_with("/NS_102571_Hit_01"));
+                                let s = skin_ns.iter().find(|n| n.ends_with("/NS_102571_Trajectory_03"));
+                                if let (Some(d), Some(s)) = (d, s) {
+                                    log(format!("  NS test: {file_name}: {d} -> {s}"));
+                                    let m = extra.entry((*def).clone()).or_default();
+                                    m.insert(d.clone(), s.clone());
+                                    m.insert("NS_102571_Hit_01".to_string(), "NS_102571_Trajectory_03".to_string());
+                                }
                             }
                         }
                     }
@@ -1491,6 +1606,33 @@ pub fn create(
                         }
                     }
                 }
+                // A cue placed over the default's as a subclass (a suffix cue) points at a copy of
+                // the default cue (`<name>_Base`), and that copy is what names the default's
+                // systems: the name swap has to reach it too, or the effect keeps the default's
+                // look (Cloak & Dagger's casing around the ult). Heroes listed in
+                // RS_BASE_NS (comma separated hero ids, or "all"); on for 1025 by default.
+                {
+                    let on = match std::env::var("RS_BASE_NS") {
+                        Ok(v) => {
+                            let v = v.trim().to_ascii_lowercase();
+                            v == "all" || v.split(',').any(|h| h.trim() == hero)
+                        }
+                        Err(_) => hero == "1025",
+                    };
+                    if on {
+                        let bases: Vec<String> = candidates
+                            .iter()
+                            .map(|p| format!("{p}_Base"))
+                            .filter(|b| {
+                                content_dir
+                                    .join(b.trim_start_matches("/Game/"))
+                                    .with_extension("uasset")
+                                    .exists()
+                            })
+                            .collect();
+                        candidates.extend(bases);
+                    }
+                }
                 let mut swapped = 0;
                 let scan_left = std::env::var_os("RS_FX_SCAN").is_some();
                 let mut used_rel: HashSet<String> = HashSet::new();
@@ -1573,7 +1715,8 @@ pub fn create(
                             }
                         }
                     }
-                    if let Some(x) = extra.get(package) {
+                    let extra_key = package.strip_suffix("_Base").unwrap_or(package);
+                    if let Some(x) = extra.get(extra_key) {
                         renames.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));
                     }
                     if renames.is_empty() {
@@ -1585,7 +1728,7 @@ pub fn create(
                         stage(&file, &content_dir, package)?
                     };
                     relocate_package(&dst, package, &renames)?;
-                    if extra.contains_key(package) {
+                    if extra.contains_key(extra_key) {
                         // The skin's cue sets IsEnemy to 0 on the swapped system (the default has
                         // 1.0, which is what colours it as an enemy effect): EndPos (0,0,5000),
                         // IsEnemy 1.0, Width 1.0  ->  IsEnemy 0.0.
@@ -1595,6 +1738,24 @@ pub fn create(
                             &[0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 156, 69, 0, 0, 0, 0, 0, 0, 128, 63],
                         )?;
                         log(format!("  NS pair: IsEnemy patched in {package} ({n} match(es))"));
+                    }
+                    // The skin's cue can set bAbsoluteRotation on a component (Morning Dew's ult
+                    // floor): the NS swap would lose it. On by default for Mantis only so far
+                    // (RS_ABS_ROTATION=1 for every hero, 0 for none).
+                    if feature("RS_ABS_ROTATION", target_id.starts_with("1020")) {
+                        let skin_pkg =
+                            format!("{up}{}", package.rsplit('/').next().unwrap_or(package));
+                        if let Ok(skin_file) =
+                            game.extract_package(&skin_pkg, &work_dir.join("scan"))
+                        {
+                            match copy_absolute_rotation(&dst, &skin_file) {
+                                Ok(0) => {}
+                                Ok(n) => log(format!(
+                                    "  Absolute rotation: {n} component(s) of {package} follow the skin's cue"
+                                )),
+                                Err(e) => log(format!("  Absolute rotation: {package}: {e:#}")),
+                            }
+                        }
                     }
                     log(format!(
                         "  NS swap: {package} ({} asset(s){})",
@@ -1647,13 +1808,120 @@ pub fn create(
             }
         }
 
+        // Default cues that dress a model of the hero in the default skin's material
+        // instances (Cloak & Dagger's form-swap "ghost": a vice mesh whose OverrideMaterials
+        // list /1025001/Materials/10250/MI_1025001_10250_*) keep those materials on the
+        // skin's mesh, and the list follows the default mesh's slot order, not the skin's:
+        // the ghost comes out with the wrong textures. The skin's own cues leave the
+        // materials out, so the default's entries are emptied (the mesh's own materials show;
+        // the VFX materials in the same list stay). Heroes in RS_VICE_MATERIALS (comma
+        // separated ids, or "all"); on for 1025.
+        if options.effects && source_id != target_id && retexture.is_none() && target_id.len() == 7 {
+            let hero = &target_id[..4];
+            let on = match std::env::var("RS_VICE_MATERIALS") {
+                Ok(v) => {
+                    let v = v.trim().to_ascii_lowercase();
+                    v == "all" || v.split(',').any(|h| h.trim() == hero)
+                }
+                Err(_) => hero == "1025",
+            };
+            if on {
+                let def_dir = format!("/Game/Marvel/Characters/{hero}/{target_id}/Materials/");
+                let mut done = 0;
+                for (rel, pkg) in index.cues.get(target_id.as_str()).into_iter().flatten() {
+                    if !rel.contains("Cue_Ability_") && !rel.contains("Cue_Scope_") {
+                        continue;
+                    }
+                    let staged = content_dir
+                        .join(pkg.trim_start_matches("/Game/"))
+                        .with_extension("uasset");
+                    let was_staged = staged.exists();
+                    let file = if was_staged {
+                        staged.clone()
+                    } else {
+                        match game.extract_package(pkg, &work_dir.join("extract")) {
+                            Ok(f) => f,
+                            Err(_) => continue,
+                        }
+                    };
+                    let cue_names = match names(&file) {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    if !cue_names.iter().any(|n| n.starts_with(&def_dir)) {
+                        continue;
+                    }
+                    let Some(none_idx) = cue_names.iter().position(|n| n == "None") else {
+                        continue;
+                    };
+                    // An override entry is a soft object path: package name, asset name
+                    // (each an FName: index + number) and an empty sub-path (length 0).
+                    let mut uexp = match std::fs::read(file.with_extension("uexp")) {
+                        Ok(u) => u,
+                        Err(_) => continue,
+                    };
+                    let word = |v: usize| (v as i32).to_le_bytes();
+                    let mut emptied = 0;
+                    for (pi, n) in cue_names.iter().enumerate() {
+                        if !n.starts_with(&def_dir) {
+                            continue;
+                        }
+                        let obj = n.rsplit('/').next().unwrap_or(n);
+                        let Some(ai) = cue_names.iter().position(|m| m == obj) else {
+                            continue;
+                        };
+                        let mut pat = Vec::new();
+                        for v in [word(pi), word(0), word(ai), word(0), word(0)] {
+                            pat.extend_from_slice(&v);
+                        }
+                        let mut rep = Vec::new();
+                        for v in [word(none_idx), word(0), word(none_idx), word(0), word(0)] {
+                            rep.extend_from_slice(&v);
+                        }
+                        let mut i = 0;
+                        while i + pat.len() <= uexp.len() {
+                            if uexp[i..i + pat.len()] == pat[..] {
+                                uexp[i..i + pat.len()].copy_from_slice(&rep);
+                                emptied += 1;
+                                i += pat.len();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                    if emptied == 0 {
+                        continue;
+                    }
+                    let dst = if was_staged {
+                        staged
+                    } else {
+                        stage(&file, &content_dir, pkg)?
+                    };
+                    std::fs::write(dst.with_extension("uexp"), &uexp)?;
+                    relocate_package(&dst, pkg, &HashMap::new())?;
+                    log(format!(
+                        "  Vice materials: {pkg} ({emptied} override(s) emptied)"
+                    ));
+                    done += 1;
+                }
+                if done == 0 {
+                    log("  Vice materials: no default cue overrides the default's materials".into());
+                }
+            }
+        }
+
         // RS_SET_SWITCH (default on, "0" turns it off): an ability montage keeps one set of notifies per skin,
         // each tagged with SkinID (the last three digits of the skin id, 1 for the default
         // skin) and SkinSlotID (0, or 39<skin id> for the unlockable effects). The game plays
         // the set that matches the equipped skin, which is always the default's here. Retag the
         // skin's unlockable set as the default's (1, 0) and park the default's own (1 -> 9999),
         // so the montage plays the skin's effects and sounds (including the "_lvup" ones).
+        // Cloak & Dagger (1025): their ult montage plays the default's own sounds and the skin's
+        // custom ones (Coastal Couple's "q_end_play"). Parking the default set as well made the
+        // ult's cocoon disappear, so for 1025 only the skin's set is retagged and the default's
+        // stays (RS_SET_PARK=1 parks it for them too, RS_SET_PARK=0 never parks).
         if feature("RS_SET_SWITCH", true) && source_id != target_id {
+            let park = feature("RS_SET_PARK", !target_id.starts_with("1025"));
             let skin = retexture
                 .as_ref()
                 .map_or(source_id, |r| &r.base_skin)
@@ -1680,7 +1948,7 @@ pub fn create(
                         continue;
                     }
                     let label = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    match switch_notify_set(&file, &work_dir.join("switch"), tail, slot) {
+                    match switch_notify_set(&file, &work_dir.join("switch"), tail, slot, park) {
                         Ok((0, _)) if slot != 0 && feature("RS_PLAIN_SWITCH", true) => {
                             // No unlockable set for the slot. The skin's plain set (SkinID =
                             // tail, slot 0) is still the one the real skin plays; the default
@@ -1721,7 +1989,7 @@ pub fn create(
                             );
                             let own_only = skin_rels.iter().any(|r| !def_rels.contains(r));
                             let res = if own_only {
-                                switch_notify_set(&file, &work_dir.join("switch"), tail, 0)
+                                switch_notify_set(&file, &work_dir.join("switch"), tail, 0, park)
                             } else {
                                 Ok((0, 0))
                             };
@@ -1831,7 +2099,11 @@ pub fn create(
             mvp: options.mvp,
         })
     })();
-    let _ = std::fs::remove_dir_all(work_dir);
+    if feature("RS_KEEP_WORK", false) {
+        log(format!("  RS_KEEP_WORK: files kept in {}", work_dir.display()));
+    } else {
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
     result
 }
 
@@ -1957,9 +2229,15 @@ fn patch_unique(path: &Path, pat: &[u8], rep: &[u8]) -> Result<usize> {
 /// notify's block starts with the fragment bytes 80 03 01 80 03 01 followed by four
 /// little-endian i32: a count, SkinID, a zero and SkinSlotID. The set tagged
 /// (skin_tail, slot) becomes the default's (1, 0) and the default's own (1, 0) is parked
-/// at SkinID 9999. Values keep their size, so nothing else moves. Returns (retagged,
+/// at SkinID 9999 (only when `park`). Values keep their size, so nothing else moves. Returns (retagged,
 /// parked); the file is only rewritten when a set was retagged.
-fn switch_notify_set(uasset: &Path, _tmp: &Path, skin_tail: i64, slot: i64) -> Result<(usize, usize)> {
+fn switch_notify_set(
+    uasset: &Path,
+    _tmp: &Path,
+    skin_tail: i64,
+    slot: i64,
+    park: bool,
+) -> Result<(usize, usize)> {
     const MARK: [u8; 6] = [0x80, 0x03, 0x01, 0x80, 0x03, 0x01];
     let uexp = uasset.with_extension("uexp");
     let mut data = std::fs::read(&uexp).with_context(|| format!("reading {}", uexp.display()))?;
@@ -1985,10 +2263,12 @@ fn switch_notify_set(uasset: &Path, _tmp: &Path, skin_tail: i64, slot: i64) -> R
     }
     // Park the default set first, so the retagged ones are not parked as well.
     let mut parked = 0;
-    for &p in &blocks {
-        if is(&data, p, 1, 0) {
-            data[p + 4..p + 8].copy_from_slice(&9999i32.to_le_bytes());
-            parked += 1;
+    if park {
+        for &p in &blocks {
+            if is(&data, p, 1, 0) {
+                data[p + 4..p + 8].copy_from_slice(&9999i32.to_le_bytes());
+                parked += 1;
+            }
         }
     }
     for &p in &blocks {
@@ -3457,6 +3737,287 @@ pub fn spell_out_script_import_numbers(uasset: &Path) -> Result<usize> {
     }
     std::fs::write(uasset, buf)?;
     Ok(added.len())
+}
+
+// ---------------------------------------------------------------------------
+// copy_absolute_rotation: a skin's cue can set a flag on its Niagara component that
+// the default's does not (the Morning Dew ult floor has bAbsoluteRotation: the flower
+// stays put instead of turning with the character). The NS swap only renames the systems
+// in the default's cue, so the flag is lost. Cooked properties are "unversioned": a
+// header of (skip, count) fragments lists which schema indices are present, and the
+// values follow in index order. A boolean that is true is one byte (1); it sits right
+// before the value of the last property (the AssetUserData array, the same bytes in both
+// cues). So setting it is two edits to the component template: add its index to the
+// fragments and insert that byte, then grow the export by the difference.
+// ---------------------------------------------------------------------------
+
+/// Schema indices listed by an unversioned property header at `o`, and its length.
+fn header_indices(u: &[u8], mut o: usize) -> Result<(Vec<u32>, usize)> {
+    let start = o;
+    let (mut at, mut vals) = (0u32, vec![]);
+    loop {
+        let v = u16::from_le_bytes(u.get(o..o + 2).context("package truncated")?.try_into()?);
+        o += 2;
+        ensure!(v & 0x80 == 0, "property header has a zero mask");
+        at += u32::from(v & 0x7f);
+        let n = u32::from(v >> 9);
+        vals.extend(at..at + n);
+        at += n;
+        if v & 0x100 != 0 {
+            break;
+        }
+    }
+    Ok((vals, o - start))
+}
+
+fn header_bytes(vals: &[u32]) -> Vec<u8> {
+    let mut runs: Vec<(u32, u32)> = vec![];
+    for &v in vals {
+        match runs.last_mut() {
+            Some(r) if r.0 + r.1 == v && r.1 < 127 => r.1 += 1,
+            _ => runs.push((v, 1)),
+        }
+    }
+    let mut frags: Vec<(u32, u32)> = vec![];
+    let mut at = 0;
+    for (start, n) in runs {
+        let mut gap = start - at;
+        while gap > 127 {
+            frags.push((127, 0));
+            gap -= 127;
+        }
+        frags.push((gap, n));
+        at = start + n;
+    }
+    let last = frags.len() - 1;
+    let mut out = vec![];
+    for (k, (skip, n)) in frags.into_iter().enumerate() {
+        let v = skip | (n << 9) | if k == last { 0x100 } else { 0 };
+        out.extend((v as u16).to_le_bytes());
+    }
+    out
+}
+
+/// (name#number, SerialSize, SerialOffset) of every export of a cooked package.
+fn export_list(raw: &[u8], pos: &HashMap<&str, usize>) -> Result<Vec<(String, i64, i64)>> {
+    let names = name_entries(raw, pos)?;
+    let first = i32_at(raw, pos["ExportOffset"])? as usize;
+    let mut out = vec![];
+    for i in 0..i32_at(raw, pos["ExportCount"])? as usize {
+        let e = first + i * 96;
+        let name = names
+            .get(i32_at(raw, e + 0x10)? as usize)
+            .map(|n| n.0.clone())
+            .context("bad export name")?;
+        out.push((
+            format!("{name}#{}", i32_at(raw, e + 0x14)?),
+            i64_at(raw, e + 0x1c)?,
+            i64_at(raw, e + 0x24)?,
+        ));
+    }
+    Ok(out)
+}
+
+/// Adds `name` to a package's name map when it is not there; returns its index. Moves the
+/// header offsets behind the name map like `relocate_package` does.
+fn ensure_name(path: &Path, name: &str) -> Result<usize> {
+    let raw = std::fs::read(path)?;
+    let pos = summary_positions(&raw)?;
+    let entries = name_entries(&raw, &pos)?;
+    if let Some(i) = entries.iter().position(|e| e.0 == name) {
+        return Ok(i);
+    }
+    let names_end = match entries.last() {
+        Some(e) => e.2,
+        None => i32_at(&raw, pos["NameOffset"])? as usize,
+    };
+    let mut add = fstring(name);
+    add.extend([0u8; 4]); // hash; the packer recomputes name hashes
+    let delta = add.len() as i64;
+    let mut buf = raw[..names_end].to_vec();
+    buf.extend(&add);
+    buf.extend(&raw[names_end..]);
+    let shifted = |v: i64| if v >= names_end as i64 { v + delta } else { v };
+    let put_i32 = |buf: &mut Vec<u8>, p: usize, v: i64| {
+        buf[p..p + 4].copy_from_slice(&(v as i32).to_le_bytes())
+    };
+    let put_i64 =
+        |buf: &mut Vec<u8>, p: usize, v: i64| buf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+    for field in OFFSET_FIELDS {
+        put_i32(&mut buf, pos[field], shifted(i32_at(&raw, pos[field])? as i64));
+    }
+    put_i32(&mut buf, pos["NameCount"], entries.len() as i64 + 1);
+    put_i32(
+        &mut buf,
+        pos["TotalHeaderSize"],
+        i32_at(&raw, pos["TotalHeaderSize"])? as i64 + delta,
+    );
+    put_i64(
+        &mut buf,
+        pos["BulkDataStartOffset"],
+        i64_at(&raw, pos["BulkDataStartOffset"])? + delta,
+    );
+    let export_offset = shifted(i32_at(&raw, pos["ExportOffset"])? as i64) as usize;
+    for i in 0..i32_at(&raw, pos["ExportCount"])? as usize {
+        let e = export_offset + i * 96 + 0x24; // SerialOffset
+        let v = i64_at(&buf, e)?;
+        put_i64(&mut buf, e, v + delta);
+    }
+    std::fs::write(path, buf)?;
+    Ok(entries.len())
+}
+
+/// Gives the component templates of `dst` (the default's cue, already carrying the skin's
+/// systems) the one extra property the same-named template of the skin's cue sets, when the
+/// skin's cue names bAbsoluteRotation. The blueprint also keeps a list of the properties
+/// that differ from the class defaults (cooked component instancing data, in the SCS node):
+/// the game only applies the listed ones, so the property goes there too. Returns how many
+/// templates changed.
+fn copy_absolute_rotation(dst: &Path, skin: &Path) -> Result<usize> {
+    const FLAG: &str = "bAbsoluteRotation";
+    let (sraw, spos) = {
+        let raw = std::fs::read(skin)?;
+        let pos = summary_positions(&raw)?;
+        (raw, pos)
+    };
+    if !name_entries(&sraw, &spos)?.iter().any(|n| n.0 == FLAG) {
+        return Ok(0);
+    }
+    let suexp = std::fs::read(skin.with_extension("uexp"))?;
+    let skin_total = i32_at(&sraw, spos["TotalHeaderSize"])? as i64;
+    let skin_exports = export_list(&sraw, &spos)?;
+
+    let flag_name = ensure_name(dst, FLAG)?;
+    let mut raw = std::fs::read(dst)?;
+    let pos = summary_positions(&raw)?;
+    let mut uexp = std::fs::read(dst.with_extension("uexp"))?;
+    let total = i32_at(&raw, pos["TotalHeaderSize"])? as i64;
+    let exports = export_list(&raw, &pos)?;
+    let names = name_entries(&raw, &pos)?;
+
+    // Edits to the .uexp: (export index, position, bytes removed, bytes inserted).
+    let mut ops: Vec<(usize, usize, usize, Vec<u8>)> = vec![];
+    let mut templates = 0;
+    for (i, (name, size, offset)) in exports.iter().enumerate() {
+        if !name.contains("_GEN_VARIABLE#") || name.starts_with("DefaultSceneRoot") {
+            continue;
+        }
+        let Some((_, ssize, soffset)) = skin_exports.iter().find(|e| &e.0 == name) else {
+            continue;
+        };
+        let at = usize::try_from(offset - total)?;
+        let sat = usize::try_from(soffset - skin_total)?;
+        let (Ok((have, len)), Ok((skin_has, _))) =
+            (header_indices(&uexp, at), header_indices(&suexp, sat))
+        else {
+            continue;
+        };
+        let extra: Vec<u32> = skin_has
+            .iter()
+            .copied()
+            .filter(|v| !have.contains(v))
+            .collect();
+        if extra.len() != 1 || have.iter().any(|v| !skin_has.contains(v)) {
+            continue;
+        }
+        let mut all = have.clone();
+        all.extend(extra);
+        all.sort_unstable();
+        ensure!(
+            header_bytes(&have) == uexp[at..at + len],
+            "unexpected property header encoding"
+        );
+        // The skin's template is the default's with one byte (1) added in front of the
+        // tail both end with.
+        let ours = uexp.get(at..at + *size as usize).context("package truncated")?;
+        let theirs = suexp
+            .get(sat..sat + *ssize as usize)
+            .context("package truncated")?;
+        let tail = ours
+            .iter()
+            .rev()
+            .zip(theirs.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if tail + 1 >= theirs.len() || theirs[theirs.len() - tail - 1] != 1 || tail == 0 {
+            continue;
+        }
+        ops.push((i, at + ours.len() - tail, 0, vec![1]));
+        ops.push((i, at, len, header_bytes(&all)));
+        templates += 1;
+    }
+    if templates == 0 {
+        return Ok(0);
+    }
+
+    // The list of changed properties: entries are `80 07 02 <name> <number> <class>`, kept
+    // in property order, and the one for AssetUserData comes right after where the new
+    // one goes. The list starts with its length (an int32) in front of the first entry.
+    let aud = names
+        .iter()
+        .position(|n| n.0 == "AssetUserData")
+        .context("no AssetUserData name")?;
+    let mut hit = None;
+    let mut hits = 0;
+    for (i, (name, size, offset)) in exports.iter().enumerate() {
+        if !name.starts_with("SCS_Node") {
+            continue;
+        }
+        let at = usize::try_from(offset - total)?;
+        let b = uexp.get(at..at + *size as usize).context("package truncated")?;
+        let mut pattern = vec![0x80, 0x07, 0x02];
+        pattern.extend((aud as u32).to_le_bytes());
+        pattern.extend([0u8; 4]);
+        let Some(p) = b.windows(pattern.len()).position(|w| w == pattern.as_slice()) else {
+            continue;
+        };
+        let Some(q) = b.windows(3).position(|w| w == [0x80, 0x07, 0x02]) else {
+            continue;
+        };
+        if q < 4 || p + 15 > b.len() {
+            continue;
+        }
+        let count = i32::from_le_bytes(b[q - 4..q].try_into()?);
+        if !(1..=64).contains(&count) {
+            continue;
+        }
+        let mut entry = vec![0x80, 0x07, 0x02];
+        entry.extend((flag_name as u32).to_le_bytes());
+        entry.extend([0u8; 4]);
+        entry.extend(&b[p + 11..p + 15]); // owner class, as in the AssetUserData entry
+        hits += 1;
+        hit = Some((i, at + q - 4, count, at + p, entry));
+    }
+    if let (1, Some((i, count_at, count, entry_at, entry))) = (hits, hit) {
+        ops.push((i, entry_at, 0, entry));
+        ops.push((i, count_at, 4, (count + 1).to_le_bytes().to_vec()));
+    }
+
+    // Splice from the back so earlier positions stay valid, then fix the export table.
+    let mut grown = vec![0i64; exports.len()];
+    ops.sort_by_key(|o| std::cmp::Reverse(o.1));
+    for (i, at, remove, insert) in &ops {
+        grown[*i] += insert.len() as i64 - *remove as i64;
+        uexp.splice(*at..*at + *remove, insert.iter().copied());
+    }
+    let first = i32_at(&raw, pos["ExportOffset"])? as usize;
+    for (i, (_, size, offset)) in exports.iter().enumerate() {
+        let before: i64 = exports
+            .iter()
+            .enumerate()
+            .filter(|(j, e)| *j != i && e.2 < *offset)
+            .map(|(j, _)| grown[j])
+            .sum();
+        let e = first + i * 96;
+        raw[e + 0x1c..e + 0x24].copy_from_slice(&(size + grown[i]).to_le_bytes());
+        raw[e + 0x24..e + 0x2c].copy_from_slice(&(offset + before).to_le_bytes());
+    }
+    let b = pos["BulkDataStartOffset"];
+    let bulk = i64_at(&raw, b)? + grown.iter().sum::<i64>();
+    raw[b..b + 8].copy_from_slice(&bulk.to_le_bytes());
+    std::fs::write(dst, raw)?;
+    std::fs::write(dst.with_extension("uexp"), uexp)?;
+    Ok(templates)
 }
 
 #[cfg(test)]
