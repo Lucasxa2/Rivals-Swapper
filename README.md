@@ -20,8 +20,9 @@ All Credits to the real creator of the app nyakuoff -The Goat-
 - **Weapons Fixed**
 - **Weapon NOT Fixed**: Deadpool change but has the wrong textures
 - **Repak-gui KawaiiPhysics implemented**: Now you doens't need to fix some skins using the repak-gui, with that custom VFX start appering some still bugged and need fix.
-- **VFX That Need Fixes**: Phoenix - Ice Phoenix, Storm - Marvel Tōkon: Fighting Souls, Jeff The Land Shark - Noob Nibbler, and others.
-- **VFX That Does Work**: Scarlet Witch - Seaside Sorceress, Psylocke - Fleeting Butterfly, Luna Snow - Sonic Trailblazer, Rogue - Mrs. X, Spider-Man - Worthy Spider-Man, Hawkeye - Bed-Stuy's Best, Hela - Consort of Khonshu (not 100% sure).
+- **Most Ult Songs Work**
+- **VFX That Need Fixes**: Phoenix - Ice Phoenix, Storm - Marvel Tōkon: Fighting Souls, Rocket Raccoon - Retro Rocketeer E skill.
+- **VFX That Does Work**: Scarlet Witch - Seaside Sorceress, Psylocke - Fleeting Butterfly, Luna Snow - Sonic Trailblazer, Rogue - Mrs. X, Spider-Man - Worthy Spider-Man, Hawkeye - Bed-Stuy's Best, Hela - Consort of Khonshu (not 100% sure) and others.
 
 ## Prerequisites
 
