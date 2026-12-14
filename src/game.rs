@@ -66,6 +66,24 @@ pub struct SkinIndex {
     /// Materials in first-person weapon folders (".../Weapons/<dir>_1P/..."), which reuse the
     /// third-person MI names: lowercased package -> package.
     pub weapon_mats_1p: HashMap<String, HashMap<String, String>>,
+    /// Every weapon mesh per skin as (letters of its name without the id, package), including the
+    /// default skin's meshes named after the ability instead of the skin id (Rocket's
+    /// SK_Device_Up_102341): lets `cannons` pair a skin's SK_1023002_Device_Up with them.
+    pub weapon_names: HashMap<String, Vec<(String, String)>>,
+}
+
+/// "SK_1023002_Device_Up" and "SK_Device_Up_102341" both give "deviceup": lowercase letters only,
+/// without the SK_/SM_/WP_ prefix.
+fn weapon_norm(file: &str) -> String {
+    let mut s = file.to_ascii_lowercase();
+    loop {
+        let t = ["sk_", "sm_", "wp_"].iter().find_map(|p| s.strip_prefix(p).map(str::to_string));
+        match t {
+            Some(t) => s = t,
+            None => break,
+        }
+    }
+    s.chars().filter(|c| c.is_ascii_lowercase()).collect()
 }
 
 impl Game {
@@ -335,6 +353,16 @@ if let Some(m) = wmat_re.captures(&path) {
 let dir = m.get(4).map_or("", |d| d.as_str());
     let lower = file.to_ascii_lowercase();
     let is_mesh = !(lower.ends_with("_skeleton") || lower.contains("physics"));
+    if is_mesh && skin.starts_with(hero) {
+        let d = dir.to_ascii_lowercase();
+        if !["lobby", "mvp", "emote", "hovertofull"].iter().any(|w| d.contains(*w)) {
+            let list = index.weapon_names.entry(skin.to_string()).or_default();
+            let pkg = format!("/Game/{}", &m[1]);
+            if !list.iter().any(|(_, p)| *p == pkg) {
+                list.push((weapon_norm(file), pkg));
+            }
+        }
+    }
     if is_mesh && skin.starts_with(hero) && file.contains(skin) {
         let key = format!("{dir}/{file}")
             .to_ascii_lowercase()
@@ -400,6 +428,56 @@ for (skin, list) in index.cannons.iter_mut() {
             .collect();
         if cands.len() == 1 {
             list[cands[0]].0 = dk.clone();
+        }
+    }
+}
+// Weapon meshes the default skin names after the ability rather than the skin id (Rocket's
+// SK_Device_Up_102341, SK_102351_Super_Power_Amplifier01): a skin's mesh with the same name
+// (SK_1023002_Device_Up) gets the same key "~<letters>", so it is moved onto that mesh.
+// RS_NAMED_WEAPONS: hero ids separated by commas, or "all" ("0" turns it off); on for 1023.
+{
+    let wanted = std::env::var("RS_NAMED_WEAPONS").unwrap_or_else(|_| "1023".to_string());
+    let wanted = wanted.trim().to_ascii_lowercase();
+    let named = index.weapon_names.clone();
+    let before = index.cannons.clone(); // the default's list as the file names gave it
+    let skins: Vec<String> = index.cannons.keys().cloned().collect();
+    for skin in skins {
+        if skin.len() != 7 || skin.ends_with("001") {
+            continue;
+        }
+        let hero = &skin[..4];
+        if wanted == "0" || !(wanted == "all" || wanted.split(',').any(|h| h.trim() == hero)) {
+            continue;
+        }
+        let default_id = format!("{hero}001");
+        let Some(dnames) = named.get(&default_id) else { continue };
+        let default_list = before.get(&default_id).cloned().unwrap_or_default();
+        let mut adds: Vec<(String, String)> = vec![];
+        if let Some(list) = index.cannons.get_mut(&skin) {
+            for entry in list.iter_mut() {
+                if entry.0.contains("_lobby")
+                    || entry.0.starts_with('~')
+                    || default_list.iter().any(|(k, _)| *k == entry.0)
+                {
+                    continue;
+                }
+                let norm = weapon_norm(entry.1.rsplit('/').next().unwrap_or(""));
+                let cands: Vec<&(String, String)> = dnames.iter().filter(|(n, _)| *n == norm).collect();
+                if norm.is_empty() || cands.len() != 1 || default_list.iter().any(|(_, p)| *p == cands[0].1) {
+                    continue;
+                }
+                let key = format!("~{norm}");
+                adds.push((key.clone(), cands[0].1.clone()));
+                entry.0 = key;
+            }
+        }
+        if !adds.is_empty() {
+            let d = index.cannons.entry(default_id).or_default();
+            for a in adds {
+                if !d.iter().any(|(k, _)| *k == a.0) {
+                    d.push(a);
+                }
+            }
         }
     }
 }
