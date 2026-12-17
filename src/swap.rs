@@ -108,6 +108,12 @@ pub fn create(
             .context("The default skin's mesh wasn't found in the game files.")?;
 
         let content_dir = work_dir.join("staging/Marvel/Content");
+        // Skin UI widgets go into a container of their own (see "Ability UI" below).
+        let ui_content_dir = work_dir.join("staging_ui/Marvel/Content");
+        let ui_mod_name = format!("RivalsSwapper_SkinUI_{}", &target_id[..4]);
+        for f in mod_files(mods_dir, &ui_mod_name) {
+            let _ = std::fs::remove_file(f);
+        }
         let none = vec![];
         let lobby_meshes = index.lobby.get(mesh_skin).unwrap_or(&none);
         let lobby_targets = index.lobby.get(target_id).unwrap_or(&none);
@@ -170,6 +176,37 @@ pub fn create(
                             }
                             None => HashMap::new(),
                         };
+                        if !lobby && *form == 0 && feature("RS_SK_DIFF", false) {
+                            // Diagnostic: names (bones, sockets, curves) the skin's mesh
+                            // has and the default's doesn't, and vice versa.
+                            match game.extract_package(target, &work_dir.join("extract_default")) {
+                                Ok(def) => {
+                                    let a: std::collections::BTreeSet<String> = names(&mesh)?
+                                        .into_iter()
+                                        .filter(|n| !n.starts_with('/'))
+                                        .collect();
+                                    let b: std::collections::BTreeSet<String> = names(&def)?
+                                        .into_iter()
+                                        .filter(|n| !n.starts_with('/'))
+                                        .collect();
+                                    let only_skin: Vec<&String> = a.difference(&b).collect();
+                                    let only_def: Vec<&String> = b.difference(&a).collect();
+                                    log(format!(
+                                        "  SK diff {mesh_name}: {} name(s) only in the skin: {:?}",
+                                        only_skin.len(),
+                                        only_skin.iter().take(150).collect::<Vec<_>>()
+                                    ));
+                                    log(format!(
+                                        "  SK diff {mesh_name}: {} name(s) only in the default: {:?}",
+                                        only_def.len(),
+                                        only_def.iter().take(150).collect::<Vec<_>>()
+                                    ));
+                                }
+                                Err(e) => log(format!(
+                                    "  SK diff: could not extract the default mesh: {e:#}"
+                                )),
+                            }
+                        }
                         stage(&mesh, &content_dir, target)?;
                         renames
                     }
@@ -238,6 +275,15 @@ pub fn create(
                     // the list, "none" moves every weapon as before).
                     let skip_list = std::env::var("RS_CANNON_SKIP")
                         .unwrap_or_else(|_| "SpiritualFox".to_string());
+                    // Static meshes (SM_WP_...): the engine failed to load the copy's BodySetup
+                    // (Black Widow Frostbite Fairy's Stick_R: "Serial size mismatch" at selection),
+                    // so the default's stays (RS_CANNON_STATIC=1 moves them anyway).
+                    if name.starts_with("SM_") && !feature("RS_CANNON_STATIC", false) {
+                        log(format!(
+                            "  Cannon skipped: {name} (static mesh; RS_CANNON_STATIC=1 moves it)"
+                        ));
+                        continue;
+                    }
                     if skip_list
                         .split(',')
                         .map(str::trim)
@@ -516,6 +562,85 @@ pub fn create(
             }
         }
 
+        // Black Widow Frostbite Fairy: the default weapon cue applies MI_1033001_ElectricRifle_Weapon_02
+        // and _01 (by path, in that slot order) to the rifle; the skin's rifle has its own slots
+        // (_01, _02 first), so the default MIs take the skin's by slot position.
+        if weapons_on && source_id.starts_with("1033003") && feature("RS_RIFLE_MI", true) {
+            let from = "/Game/Marvel/Characters/1033/1033003/Weapons/ElectricRifle_FFP/Materials/MI_1033003_ElextrucRifle_Weapon";
+            let to = "/Game/Marvel/Characters/1033/1033001/Weapons/ElectricRifle_FPP/Materials/MI_1033001_ElectricRifle_Weapon";
+            for (src_suffix, dst_suffix) in [("_01", "_02"), ("_02", "_01")] {
+                let src_pkg = format!("{from}{src_suffix}");
+                let dst_pkg = format!("{to}{dst_suffix}");
+                match game.extract_package(&src_pkg, &work_dir.join("extract")) {
+                    Ok(mi) => {
+                        stage(&mi, &content_dir, &dst_pkg)?;
+                        let p = content_dir
+                            .join(dst_pkg.trim_start_matches("/Game/"))
+                            .with_extension("uasset");
+                        let old = relocate_package(&p, &dst_pkg, &HashMap::new())?;
+                        log(format!("  Rifle MI: {old} -> {dst_pkg}"));
+                    }
+                    Err(e) => log(format!("  Rifle MI: {src_pkg} not taken: {e:#}")),
+                }
+            }
+        }
+
+        // Ability UI the skin has its own widgets for (Black Widow's ult scope: reticle and
+        // bullet HUD, `WBP_Reticle_103321_391033504`): the game loads the default's widgets
+        // by name, so the skin's take their paths (classes renamed to the default's).
+        // Off by default (the game keeps drawing the default widgets): RS_SKIN_UI=1 turns it on;
+        // RS_SKIN_UI_HEROES lists the heroes (default 1033).
+        if feature("RS_SKIN_UI", false) && target_id.len() >= 4 && mesh_skin.len() >= 7 {
+            let hero = &target_id[..4];
+            let heroes = std::env::var("RS_SKIN_UI_HEROES").unwrap_or_else(|_| "1033".into());
+            if heroes.split(',').any(|h| h.trim() == hero) {
+                let tag = format!("_39{}", &mesh_skin[..7]);
+                let dir = format!("/Game/Marvel/UI/Blueprints/Ability/AbilityUIC/{hero}/");
+                let norm = |leaf: &str| leaf.replace('_', "").to_ascii_lowercase();
+                let all = game.packages_under(&dir);
+                let leaf_of = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+                let defaults: Vec<&String> =
+                    all.iter().filter(|p| !leaf_of(p).contains("_39")).collect();
+                let separate = feature("RS_SKIN_UI_SEPARATE", true);
+                let skip_ui: Vec<String> = std::env::var("RS_SKIN_UI_SKIP")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                let mut made: HashSet<String> = HashSet::new();
+                let mut skin_ui: Vec<&String> =
+                    all.iter().filter(|p| leaf_of(p).contains(&tag)).collect();
+                skin_ui.sort();
+                for pkg in skin_ui {
+                    let want = norm(&leaf_of(pkg).replace(&tag, ""));
+                    let Some(target) = defaults.iter().find(|d| norm(&leaf_of(d)) == want) else {
+                        log(format!("  Skin UI: {pkg} has no default widget"));
+                        continue;
+                    };
+                    if skip_ui
+                        .iter()
+                        .any(|k| pkg.to_ascii_lowercase().contains(k.as_str()))
+                    {
+                        log(format!("  Skin UI: {pkg} skipped (RS_SKIN_UI_SKIP)"));
+                        continue;
+                    }
+                    let dest = if separate {
+                        &ui_content_dir
+                    } else {
+                        &content_dir
+                    };
+                    match place_blueprint(game, &work_dir, dest, pkg, target, &mut made) {
+                        Ok(true) => log(format!(
+                            "  Skin UI: {pkg} -> {target} (parent kept as _Base)"
+                        )),
+                        Ok(false) => log(format!("  Skin UI: {pkg} -> {target}")),
+                        Err(e) => log(format!("  Skin UI: {pkg} not taken: {e:#}")),
+                    }
+                }
+            }
+        }
+
         // Weapons the skin only recolors: the default weapon mesh with the skin's materials.
         if let Some(defaults) = index.cannons.get(target_id).filter(|_| weapons_on) {
             let own = if retexture.is_none() {
@@ -704,7 +829,13 @@ pub fn create(
         // Cue_Summoner_Loop_10234101_002_BP: crashed the game and made it lag) and the ult
         // (Cue_Summoner_Loop_10235101_002_BP: hid the default cue's black-hole ring), so neither
         // is placed. RS_SUFFIX_CUES also takes a comma list of cue-name parts ("10234101").
-        let suffix_env = std::env::var("RS_SUFFIX_CUES").ok();
+        // Deadpool (1057) Moment Stealer: the weapon fire / blade cues and the diary's upgrade
+        // cues only exist as suffix cues (RS_SUFFIX_CUES=0 turns this off).
+        let suffix_env = std::env::var("RS_SUFFIX_CUES").ok().or_else(|| {
+            target_id
+                .starts_with("1057")
+                .then(|| "10571102,10571103,105721,105722,105724,105725".to_string())
+        });
         let suffix_parts: Vec<String> = match suffix_env.as_deref().map(str::trim) {
             Some(v)
                 if !v.is_empty()
@@ -929,9 +1060,15 @@ pub fn create(
                     // interfaces' bone filters); a name swap keeps the default's values and the
                     // swirl lands in the wrong place. Off by default (it changed nothing in game);
                     // RS_SUBCLASS_CUES is a comma list of cue names ("0" for none).
-                    if target_id.starts_with("1016") {
-                        let list =
-                            std::env::var("RS_SUBCLASS_CUES").unwrap_or_else(|_| "0".to_string());
+                    // Jubilee (1064) Snowy Sparkler: the ult wave's Christmas trees are a
+                    // CueCombineNiagara system whose cue adds a fade parameter (FadingCurve) the
+                    // default's cue lacks, so that cue is placed as a subclass.
+                    {
+                        // Vampy Jammies (1064300) lost its trees when the cue became a subclass;
+                        // Snowy Sparkler (1064002) shows none either way, so no hero gets one.
+                        let fallback = "0";
+                        let list = std::env::var("RS_SUBCLASS_CUES")
+                            .unwrap_or_else(|_| fallback.to_string());
                         if list
                             .split(',')
                             .map(str::trim)
@@ -1122,7 +1259,22 @@ pub fn create(
                     }
                     // Diagnostic (RS_UPGRADED_SKIP=Summoner_Loop_10288101,...): leave the default's
                     // own version of the cues whose file name contains one of these words.
-                    if let Ok(skip) = std::env::var("RS_UPGRADED_SKIP") {
+                    // Coastal Couple (1025305): re-parenting Cue_Scope_Loop_10257101_BP or copying
+                    // Cue_Ability_Loop_10257102_BP makes the game exit silently at hero select; the
+                    // skin's effects (water spiral, dolphins, trails) come from the other cues.
+                    // Black Widow (1033, Frostbite Fairy 1033003 and Aquatic Assassin 1033504 tested): the skin's
+                    // weapon cue, re-parented, leaves the weapons floating or exits the game silently (its mesh components lose their link to the default's); the
+                    // default cue stays and the skin's rifle MIs are copied onto the ones it names.
+                    let default_skip = if package.contains("/391025305/") {
+                        "Scope_Loop_10257101,Ability_Loop_10257102".to_string()
+                    } else if package.contains("/391033") {
+                        "Cue_Weapon_Loop_103312".to_string()
+                    } else {
+                        String::new()
+                    };
+                    if let Ok(skip) = std::env::var("RS_UPGRADED_SKIP")
+                        .or_else(|_| Ok::<_, std::env::VarError>(default_skip))
+                    {
                         let lower = file_name.to_ascii_lowercase();
                         if skip
                             .split(',')
@@ -1597,6 +1749,8 @@ pub fn create(
                     .exists()
             })
             .filter(|(p, _)| !(p.contains("/Animations/Emotes/") && !p.contains("Lobby")))
+            // Diagnostic: RS_NO_OVERRIDES=1 leaves the default's animations alone.
+            .filter(|_| !feature("RS_NO_OVERRIDES", false))
             .collect();
         for (package, renames) in &overrides {
             log(format!("    override: {package}"));
@@ -2311,7 +2465,30 @@ pub fn create(
                             }
                         }
                     }
-                    if renames.is_empty() {
+                    // Cue-level audio ids (RS_CUE_AUDIO, default on): a skin's cue that sets its own
+                    // LoopAudioID (Jubilee Snowy Sparkler's ult music, 10645104) keeps the default's
+                    // when the cue is left to the name swap, so the music never changed.
+                    let cue_audio: Option<(i32, i32, u32)> = if feature("RS_CUE_AUDIO", true)
+                        && !package.ends_with("/Cue_Buff_10166102_BP")
+                    {
+                        let leaf = package.rsplit('/').next().unwrap_or(package);
+                        let base = leaf
+                            .rsplit('_')
+                            .nth(1)
+                            .and_then(|n| n.parse::<i32>().ok())
+                            .unwrap_or(0);
+                        if leaf.starts_with("Cue_") && base >= 1_000_000 {
+                            game.extract_package(&format!("{up}{leaf}"), &work_dir.join("scan"))
+                                .ok()
+                                .and_then(|f| skin_cue_audio(&f, base).ok().flatten())
+                                .map(|(want, first)| (base, want, first))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if renames.is_empty() && cue_audio.is_none() {
                         continue;
                     }
                     let dst = if was_staged {
@@ -2320,6 +2497,15 @@ pub fn create(
                         stage(&file, &content_dir, package)?
                     };
                     relocate_package(&dst, package, &renames)?;
+                    if let Some((base, want, first)) = cue_audio {
+                        match apply_cue_audio(&dst, base, want, first) {
+                            Ok(true) => log(format!("  Cue audio: AudioID {want} in {package}")),
+                            Ok(false) => log(format!(
+                                "  Cue audio: AudioID {want} not applied in {package} (the default's first property differs)"
+                            )),
+                            Err(e) => log(format!("  Cue audio: {package}: {e:#}")),
+                        }
+                    }
                     if package.ends_with("/Cue_Buff_10166102_BP") {
                         // The default Buff cue overrides User.IsEnemy / User.Size_Main on its
                         // Niagara component (two 8-byte value blocks, each [0.0][1.0] and
@@ -2943,8 +3129,17 @@ pub fn create(
         // custom ones (Coastal Couple's "q_end_play"). Parking the default set as well made the
         // ult's cocoon disappear, so for 1025 only the skin's set is retagged and the default's
         // stays (RS_SET_PARK=1 parks it for them too, RS_SET_PARK=0 never parks).
+        // Iron Fist (1052): the skin's own whoosh sounds are silent when the default skin is
+        // equipped, and the default's whoosh set is what plays the wind, so it is not parked either.
+        // Deadpool (1057): the skin's diary/upgrade notifies play suffix cues (..._002_BP) the
+        // default does not have, and parking the default's set left the diary black.
         if feature("RS_SET_SWITCH", true) && source_id != target_id {
-            let park = feature("RS_SET_PARK", !target_id.starts_with("1025"));
+            let park = feature(
+                "RS_SET_PARK",
+                !(target_id.starts_with("1025")
+                    || target_id.starts_with("1052")
+                    || target_id.starts_with("1057")),
+            );
             let skin = retexture
                 .as_ref()
                 .map_or(source_id, |r| &r.base_skin)
@@ -3201,6 +3396,26 @@ pub fn create(
                 "  Retoc not found (tools/retoc/retoc-rivals-cli.exe): custom VFX may need repak-gui's Fix KawaiiPhysics"
                     .into(),
             ),
+        }
+        // The skin's UI widgets, in a container of their own named after the hero (rewritten
+        // by each swap of that hero).
+        if crate::walk(&ui_content_dir)
+            .iter()
+            .any(|f| f.extension().is_some_and(|e| e == "uasset"))
+        {
+            match pack(mods_dir, &ui_mod_name, &ui_content_dir) {
+                Ok(_) => {
+                    if let Some(exe) = retoc_exe() {
+                        if let Err(e) = retoc_repack(&exe, mods_dir, &ui_mod_name) {
+                            log(format!(
+                                "  Skin UI: retoc failed, keeping UAssetTool's container: {e:#}"
+                            ));
+                        }
+                    }
+                    log(format!("  Skin UI: widgets packed apart in {ui_mod_name}"));
+                }
+                Err(e) => log(format!("  Skin UI: container failed: {e:#}")),
+            }
         }
         // Diagnostic (RS_FX_SCAN): read the packed container back and check that every
         // staged package is really inside it.
@@ -3609,10 +3824,27 @@ fn place_blueprint(
     let bp = game.extract_package(package, &work_dir.join("extract"))?;
     let leaf = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let (own, def) = (leaf(package), leaf(target));
-    let inherits = names(&bp)?.iter().any(|n| n == target);
+    // A target whose name ends in digits (`WBP_Reticle_103321`) is stored as the text
+    // `.../WBP_Reticle` plus an FName number; its `_Base` copy keeps that number
+    // (`.../WBP_Reticle_Base_103321`) so the parent import's number stays right.
+    let (tdir, tname) = target.rsplit_once('/').unwrap_or(("", target));
+    let (thead, tnum) = split_fname(tname);
+    let (parent_key, parent_new, base) = if tnum != 0 {
+        (
+            format!("{tdir}/{thead}"),
+            format!("{tdir}/{thead}_Base"),
+            format!("{tdir}/{thead}_Base_{}", tnum - 1),
+        )
+    } else {
+        (
+            target.to_string(),
+            format!("{target}_Base"),
+            format!("{target}_Base"),
+        )
+    };
+    let inherits = names(&bp)?.iter().any(|n| n == target || *n == parent_key);
     let mut renames = HashMap::new();
     if inherits {
-        let base = format!("{target}_Base");
         let base_class = format!("{def}_Base_C");
         let mut base_renames = HashMap::new();
         base_renames.insert(format!("{def}_C"), base_class.clone());
@@ -3626,7 +3858,7 @@ fn place_blueprint(
             let staged = staged_base(content_dir, &base).with_extension("uasset");
             relocate_package(&staged, &base, &base_renames)?;
         }
-        renames.insert(target.to_string(), base);
+        renames.insert(parent_key, parent_new);
         renames.extend(base_renames);
     }
     renames.insert(format!("{own}_C"), format!("{def}_C"));
@@ -5510,7 +5742,7 @@ fn split_name_number(s: &str) -> Option<(&str, &str)> {
 }
 
 /// Cues placed straight on the game's class (RS_NATIVE_PARENT: "all", "0" to turn off, or cue
-/// file names separated by commas). Jeff's ult aim cue by default.
+/// file names separated by commas). Jeff's ult aim cue and Jubilee's tree-wave cue by default.
 fn native_parent_wanted(target: &str) -> bool {
     let leaf = target.rsplit('/').next().unwrap_or(target);
     match std::env::var("RS_NATIVE_PARENT") {
@@ -5522,7 +5754,12 @@ fn native_parent_wanted(target: &str) -> bool {
                 _ => v.split(',').any(|s| s.trim() == leaf),
             }
         }
-        Err(_) => leaf == "Cue_Ability_Loop_10477101BP",
+        // Jeff's ult aim cue, and Jubilee's Christmas-tree wave (Snowy Sparkler, Vampy
+        // Jammies): the skin cue's component overrides are lost behind a `_Base` copy.
+        Err(_) => matches!(
+            leaf,
+            "Cue_Ability_Loop_10477101BP" | "Cue_Scope_Loop_10645103_BP"
+        ),
     }
 }
 
@@ -6440,6 +6677,59 @@ fn copy_loop_audio(dst: &Path, skin: &Path, base: i32) -> Result<Option<i32>> {
     uexp[at + i..at + i + 4].copy_from_slice(&want.to_le_bytes());
     std::fs::write(dst.with_extension("uexp"), uexp)?;
     Ok(Some(want))
+}
+
+/// (uexp bytes, start, size) of a cue package's class defaults export.
+fn cue_defaults(file: &Path) -> Result<(Vec<u8>, usize, usize)> {
+    let raw = std::fs::read(file)?;
+    let pos = summary_positions(&raw)?;
+    let total = i32_at(&raw, pos["TotalHeaderSize"])? as i64;
+    let (_, size, offset) = export_list(&raw, &pos)?
+        .into_iter()
+        .find(|e| e.0.starts_with("Default__"))
+        .context("no class defaults")?;
+    let uexp = std::fs::read(file.with_extension("uexp"))?;
+    let at = usize::try_from(offset - total)?;
+    ensure!(at + size as usize <= uexp.len(), "package truncated");
+    Ok((uexp, at, size as usize))
+}
+
+/// A skin cue whose class defaults start with one audio id near the cue's own number `base`
+/// (LoopAudioID is the first property of a cue; the skin's cue sets just that one): returns
+/// the id and the schema index of that first property.
+fn skin_cue_audio(skin: &Path, base: i32) -> Result<Option<(i32, u32)>> {
+    let (u, at, size) = cue_defaults(skin)?;
+    let (idx, hlen) = header_indices(&u, at)?;
+    let others: Vec<(usize, i32)> = ids_near(&u[at..at + size], base)
+        .into_iter()
+        .filter(|(_, v)| *v != base)
+        .collect();
+    let [(i, want)] = others[..] else {
+        return Ok(None);
+    };
+    if i != hlen {
+        return Ok(None);
+    }
+    Ok(idx.first().map(|f| (want, *f)))
+}
+
+/// Puts `want` over the default cue's first property when that is the same schema property
+/// as the skin's and holds an id near `base`. Returns whether it changed anything.
+fn apply_cue_audio(dst: &Path, base: i32, want: i32, first: u32) -> Result<bool> {
+    let (mut u, at, size) = cue_defaults(dst)?;
+    let (idx, hlen) = header_indices(&u, at)?;
+    if idx.first() != Some(&first) {
+        return Ok(false);
+    }
+    let Some((i, have)) = ids_near(&u[at..at + size], base).into_iter().next() else {
+        return Ok(false);
+    };
+    if i != hlen || have == want {
+        return Ok(false);
+    }
+    u[at + i..at + i + 4].copy_from_slice(&want.to_le_bytes());
+    std::fs::write(dst.with_extension("uexp"), u)?;
+    Ok(true)
 }
 
 /// Gives the default Loki Buff cue's Niagara component a RelativeLocation (0, 0, z): Envious
